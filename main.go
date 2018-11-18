@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+    "net/url"
 )
 
 type actionType int
@@ -174,6 +175,8 @@ func doRewriter(id, url string, rwpatterns *[]RewritePattern, isDebug bool) {
 	} else {
 		// fix '"' in rurl
 		rurl = strings.Replace(rurl, "\"", "%22", -1)
+
+        rurl, err = url.ParseQuery(rurl)
 
 		if matched.Type == REWRITE {
 			AddResponse(fmt.Sprintf("%s%sOK rewrite-url=\"%s\"", id, sep, rurl))
