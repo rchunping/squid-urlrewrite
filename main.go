@@ -1,4 +1,5 @@
 package main
+// CGO_ENABLED=0 go build -o squid-urlrewrite -ldflags "-s -w" --tags static_all ./*.go
 
 import (
 	"bufio"
@@ -36,12 +37,16 @@ var (
 	config_paths       []string
 	signal_hup_chan    chan os.Signal = make(chan os.Signal, 1)
 	stdin_line_chan    chan string    = make(chan string, 100)
+	defaultTag         string
+	// An optional string to be matched against squid's 1'st extra argument
+	patternsByTag      map[string][]RewritePattern = make(map[string][]RewritePattern, 0)
 )
 
-func parseRewritePatterns() (rewritePattern []RewritePattern, isDebug bool) {
+func parseRewritePatterns() (count uint, isDebug bool) {
 
-	rewritePattern = make([]RewritePattern, 0)
+	count = 0
 	isDebug = false
+	tag := ""
 
 	for _, f := range config_paths {
 		fp, err := os.Open(f)
@@ -66,35 +71,57 @@ func parseRewritePatterns() (rewritePattern []RewritePattern, isDebug bool) {
 				continue
 			}
 
-			fs := strings.Fields(line)
+			// Split by space, preserving double-quoted parts
+			quoted := false
+			fs := strings.FieldsFunc(line, func(r rune) bool {
+				if r == '"' {
+					quoted = !quoted
+				}
+				return !quoted && r == ' '
+			})
 
-			if len(fs) == 2 && fs[0] == "loglevel" {
-				if fs[1] == "debug" {
-					isDebug = true
+			if len(fs) == 2 {
+				switch fs[0] {
+				case "loglevel":
+					if strings.Trim(fs[1], "\"") == "debug" {
+						isDebug = true
+					}
+				case "default_tag":
+					defaultTag = strings.Trim(fs[1], "\"")
 				}
 				continue
 			}
 
+			rp := RewritePattern{}
+			tag = defaultTag
+
 			if len(fs) != 3 || !(fs[0] == "rewrite" || fs[0] == "redirect") {
-				log.Printf("configure parse error: %s:%d : %s", f, lineno, "format error")
-				os.Exit(1)
+				if len(fs) == 4 && (fs[1] == "rewrite" || fs[1] == "redirect") {
+					tag = strings.Trim(fs[0], "\"")
+					fs = fs[1:]
+				} else {
+					log.Printf("configure parse error: %s:%d : %s", f, lineno, "format error")
+					os.Exit(1)
+				}
+			}
+			if isDebug {
+				fmt.Printf("\"%v\": %v \"%v\" >> \"%v\"\n", tag, fs[0], fs[1], fs[2])
 			}
 
-			rp := RewritePattern{}
 
-			if reg, err := regexp.Compile(fs[1]); err == nil {
+			if reg, err := regexp.Compile(strings.Trim(fs[1], "\"")); err == nil {
 				rp.Pattern = reg
-				rp.Target = fs[2]
+				rp.Target = strings.Trim(fs[2], "\"")
 
 				if fs[0] == "rewrite" {
 					rp.Type = REWRITE
 				} else {
 					rp.Type = REDIRECT
 
-					if len(fs[2]) >= 4 {
-						n := fs[2][0:4]
+					if len(strings.Trim(fs[2], "\"")) >= 4 {
+						n := strings.Trim(fs[2], "\"")[0:4]
 						if n == "301;" || n == "302;" {
-							rp.Target = fs[2][4:]
+							rp.Target = strings.Trim(fs[2], "\"")[4:]
 						}
 						if n == "301;" {
 							rp.Type = REDIRECT_301
@@ -102,7 +129,12 @@ func parseRewritePatterns() (rewritePattern []RewritePattern, isDebug bool) {
 					}
 				}
 
-				rewritePattern = append(rewritePattern, rp)
+				if _, ok := patternsByTag[tag]; !ok {
+					patternsByTag[tag] = make([]RewritePattern, 0)
+				}
+
+				patternsByTag[tag] = append(patternsByTag[tag], rp)
+				count++
 
 			} else {
 				log.Printf("configure regexp parse error: %s:%d : %s", f, lineno, err.Error())
@@ -139,7 +171,7 @@ func WriterResponseLines() {
 	}
 }
 
-func doRewriter(id, url string, rwpatterns *[]RewritePattern, isDebug bool) {
+func doRewriter(id, url string, isDebug bool, extra string) {
 
 	sep := " "
 	if id == "" {
@@ -150,7 +182,8 @@ func doRewriter(id, url string, rwpatterns *[]RewritePattern, isDebug bool) {
 
 	var matched RewritePattern
 
-	for _, rwp := range *rwpatterns {
+	// Tagged patterns must be compared against matched tag
+	for _, rwp := range patternsByTag[extra] {
 		ms := rwp.Pattern.FindStringSubmatch(url)
 
 		if len(ms) > 0 {
@@ -163,13 +196,30 @@ func doRewriter(id, url string, rwpatterns *[]RewritePattern, isDebug bool) {
 			matched = rwp
 			break
 		}
+	}
 
+	// Untagged patterns must be compared against any tag
+	if rurl == "" {
+		for _, rwp := range patternsByTag[""] {
+			ms := rwp.Pattern.FindStringSubmatch(url)
+
+			if len(ms) > 0 {
+				rurl = rwp.Target
+
+				for i, s := range ms {
+					rurl = strings.Replace(rurl, fmt.Sprintf("$%d", i), s, -1)
+				}
+
+				matched = rwp
+				break
+			}
+		}
 	}
 
 	if rurl == "" {
 		AddResponse(fmt.Sprintf("%s%sERR", id, sep))
 		if isDebug {
-			log.Printf("[nochange] %s -> -", url)
+			log.Printf("[nochange] %s -> - :: %s", url, extra)
 		}
 	} else {
 		// fix '"' in rurl
@@ -178,7 +228,7 @@ func doRewriter(id, url string, rwpatterns *[]RewritePattern, isDebug bool) {
 		if matched.Type == REWRITE {
 			AddResponse(fmt.Sprintf("%s%sOK rewrite-url=\"%s\"", id, sep, rurl))
 			if isDebug {
-				log.Printf("[rewrite] %s -> %s", url, rurl)
+				log.Printf("[rewrite] %s -> %s :: %s", url, rurl, extra)
 			}
 		} else {
 			s30X := "302"
@@ -188,7 +238,7 @@ func doRewriter(id, url string, rwpatterns *[]RewritePattern, isDebug bool) {
 
 			AddResponse(fmt.Sprintf("%s%sOK status=%s url=\"%s\"", id, sep, s30X, rurl))
 			if isDebug {
-				log.Printf("[redirect] %s -> %s", url, rurl)
+				log.Printf("[redirect] %s -> %s :: %s", url, rurl, extra)
 			}
 		}
 	}
@@ -197,9 +247,9 @@ func doRewriter(id, url string, rwpatterns *[]RewritePattern, isDebug bool) {
 
 func StartRewriter() {
 
-	rewritePatterns, isDebug := parseRewritePatterns()
+	count, isDebug := parseRewritePatterns()
 
-	log.Printf("got %d rewrite rules.", len(rewritePatterns))
+	log.Printf("got %d rewrite rules.", count)
 
 	var line string
 
@@ -217,22 +267,28 @@ scanloop:
 
 		id := ""
 		url := ""
+		extra := ""
 
 		fs := strings.Fields(line)
 
 		concurrency := false
-		if len(fs) >= 2 && isInt(fs[0]) {
+		// old-URL  ip-address/fqdn %lp
+		if len(fs) >= 3 && isInt(fs[0]) {
 			concurrency = true
 			id = fs[0]
 			url = fs[1]
-		} else if len(fs) >= 1 {
+			extra = fs[2]
+		} else if len(fs) == 2 {
+			url = fs[0]
+			extra = fs[1]
+		} else if len(fs) == 1 {
 			url = fs[0]
 		}
 
 		if concurrency {
-			go doRewriter(id, url, &rewritePatterns, isDebug)
+			go doRewriter(id, url, isDebug, extra)
 		} else {
-			doRewriter(id, url, &rewritePatterns, isDebug)
+			doRewriter(id, url, isDebug, extra)
 		}
 	}
 
